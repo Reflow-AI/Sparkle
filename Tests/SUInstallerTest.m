@@ -12,6 +12,8 @@
 #import "SUInstaller.h"
 #import "SUInstallerProtocol.h"
 #import "SPUInstallationType.h"
+#import "SUInstallerLauncher.h"
+#import <ServiceManagement/ServiceManagement.h>
 #import <unistd.h>
 
 @interface SUInstallerTest : XCTestCase
@@ -80,5 +82,23 @@
     [fm removeItemAtPath:expectedDestination error:nil];
 }
 #endif
+
+// The progress tool belongs in the logged in user's domain.
+// A user never gets another domain: the system domain would need authorization.
+- (void)testProgressToolDomainsForUser
+{
+    NSArray<NSString *> *domains = SPUProgressToolLaunchdDomains(NO);
+    XCTAssertEqualObjects(domains, @[(__bridge NSString *)kSMDomainUserLaunchd]);
+}
+
+// Root tries the user domain first, so a root process in a login session keeps the behavior it had.
+// A root daemon has no user domain, and since macOS 27.3 launchd refuses its user domain job.
+// The system domain has to follow, or updating from a daemon fails with SUInstallationError.
+- (void)testProgressToolDomainsForRootEndInSystemDomain
+{
+    NSArray<NSString *> *domains = SPUProgressToolLaunchdDomains(YES);
+    NSArray<NSString *> *expectedDomains = @[(__bridge NSString *)kSMDomainUserLaunchd, (__bridge NSString *)kSMDomainSystemLaunchd];
+    XCTAssertEqualObjects(domains, expectedDomains);
+}
 
 @end

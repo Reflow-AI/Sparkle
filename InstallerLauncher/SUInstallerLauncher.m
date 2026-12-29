@@ -30,6 +30,22 @@
 #include "AppKitPrevention.h"
 #endif
 
+NSArray<NSString *> *SPUProgressToolLaunchdDomains(BOOL rootUser)
+{
+    NSString *userDomain = (__bridge NSString *)kSMDomainUserLaunchd;
+    if (!rootUser) {
+        return @[userDomain];
+    }
+    
+    // A root process that is part of a user's login session (eg: sparkle-cli ran with sudo) has that user's domain.
+    // A root process outside of any login session (a launchd daemon) has no user domain.
+    // Until macOS 27.2 launchd accepted a user domain job from such a process and ran it in the system domain.
+    // Since macOS 27.3 launchd refuses it ("Could not import service from caller .. Operation not permitted"),
+    // which SMJobSubmit() reports as kSMErrorAuthorizationFailure.
+    // So if the user domain refuses the job, submit it to the system domain, where it ran before.
+    return @[userDomain, (__bridge NSString *)kSMDomainSystemLaunchd];
+}
+
 @implementation SUInstallerLauncher
 
 - (BOOL)submitProgressToolAtPath:(NSString *)progressToolPath withHostBundle:(NSBundle *)hostBundle inSystemDomainForInstaller:(BOOL)inSystemDomainForInstaller SPU_OBJC_DIRECT
@@ -56,30 +72,14 @@
     NSArray<NSString *> *arguments = @[executablePath, hostBundlePath, @(inSystemDomainForInstaller).stringValue];
     
     // The progress tool can only be ran as the logged in user, not as root
-    CFStringRef domain = kSMDomainUserLaunchd;
+    // See SPUProgressToolLaunchdDomains() for the one case where it is not submitted to the user domain
+    NSArray<NSString *> *domains = SPUProgressToolLaunchdDomains(geteuid() == 0);
     NSString *label = [NSString stringWithFormat:@"%@-sparkle-progress", hostBundleIdentifier];
     
     AuthorizationRef auth = NULL;
     Boolean submittedJob = false;
     OSStatus createStatus = AuthorizationCreate(NULL, kAuthorizationEmptyEnvironment, kAuthorizationFlagDefaults, &auth);
     if (createStatus == errAuthorizationSuccess) {
-        // Try to remove the job from launchd if it is already running
-        // We could invoke SMJobCopyDictionary() first to see if the job exists, but I'd rather avoid
-        // using it because the headers indicate it may be removed one day without any replacement
-        CFErrorRef removeError = NULL;
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        if (!SMJobRemove(domain, (__bridge CFStringRef)(label), auth, true, &removeError)) {
-#pragma clang diagnostic pop
-            if (removeError != NULL) {
-                // It's normal for a job to not be found, so this is not an interesting error
-                if (CFErrorGetCode(removeError) != kSMErrorJobNotFound) {
-                    SULog(SULogLevelError, @"Remove error: %@", removeError);
-                }
-                CFRelease(removeError);
-            }
-        }
-        
         // If we are running as the root user, there is no need to explicitly set the UserName / GroupName keys
         // because we are submitting under the user domain, which should automatically use the the console user.
         NSMutableDictionary *jobDictionary = [[NSMutableDictionary alloc] init];
@@ -92,17 +92,44 @@
         jobDictionary[@"LaunchOnlyOnce"] = @YES;
         jobDictionary[@"MachServices"] = @{SPUStatusInfoServiceNameForBundleIdentifier(hostBundleIdentifier) : @YES};
         
-        CFErrorRef submitError = NULL;
+        for (NSUInteger domainIndex = 0; domainIndex < domains.count && !submittedJob; domainIndex++) {
+            CFStringRef domain = (__bridge CFStringRef)domains[domainIndex];
+            BOOL lastDomain = (domainIndex + 1 == domains.count);
+            
+            // Try to remove the job from launchd if it is already running
+            // We could invoke SMJobCopyDictionary() first to see if the job exists, but I'd rather avoid
+            // using it because the headers indicate it may be removed one day without any replacement
+            CFErrorRef removeError = NULL;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        // SMJobSubmit is deprecated but is the only way to submit a non-permanent
-        // helper and allows us to submit to user domain without requiring authorization
-        submittedJob = SMJobSubmit(domain, (__bridge CFDictionaryRef)(jobDictionary), auth, &submitError);
+            if (!SMJobRemove(domain, (__bridge CFStringRef)(label), auth, true, &removeError)) {
 #pragma clang diagnostic pop
-        if (!submittedJob) {
-            if (submitError != NULL) {
-                SULog(SULogLevelError, @"Submit progress error: %@", submitError);
-                CFRelease(submitError);
+                if (removeError != NULL) {
+                    // It's normal for a job to not be found, so this is not an interesting error
+                    if (CFErrorGetCode(removeError) != kSMErrorJobNotFound) {
+                        SULog(SULogLevelError, @"Remove error: %@", removeError);
+                    }
+                    CFRelease(removeError);
+                }
+            }
+            
+            CFErrorRef submitError = NULL;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            // SMJobSubmit is deprecated but is the only way to submit a non-permanent
+            // helper and allows us to submit to user domain without requiring authorization
+            submittedJob = SMJobSubmit(domain, (__bridge CFDictionaryRef)(jobDictionary), auth, &submitError);
+#pragma clang diagnostic pop
+            if (!submittedJob) {
+                if (lastDomain) {
+                    SULog(SULogLevelError, @"Submit progress error: %@", submitError);
+                } else {
+                    // Not an error yet: the next domain is tried
+                    SULog(SULogLevelDefault, @"Progress tool was not accepted in %@ (%@). Trying %@", domain, submitError, domains[domainIndex + 1]);
+                }
+                if (submitError != NULL) {
+                    CFRelease(submitError);
+                }
             }
         }
         

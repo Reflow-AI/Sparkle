@@ -13,3 +13,11 @@
 // This is necessary for sandboxed applications
 @interface SUInstallerLauncher : NSObject <SUInstallerLauncherProtocol>
 @end
+
+NS_ASSUME_NONNULL_BEGIN
+
+// The launchd domains (kSMDomainUserLaunchd, kSMDomainSystemLaunchd) the progress tool is submitted to,
+// in the order they are tried. The first domain that accepts the job is used.
+NSArray<NSString *> *SPUProgressToolLaunchdDomains(BOOL rootUser);
+
+NS_ASSUME_NONNULL_END
